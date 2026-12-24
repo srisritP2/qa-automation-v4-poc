@@ -10,6 +10,12 @@
 
     <name>GeoCall V4 POC || QA Automation Suite</name>
     <url>https://srisritP2.github.io/geocall-dev-poc/</url>
+    <developers>
+        <developer>
+            <name>SriSri T</name>
+            <url>https://www.linkedin.com/in/srisri-t/</url>
+        </developer>
+    </developers>
 
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>

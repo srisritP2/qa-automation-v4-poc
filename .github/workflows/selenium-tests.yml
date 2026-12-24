@@ -296,6 +296,9 @@ jobs:
               '',
               'Live Dashboard: https://srisritP2.github.io/test-results-poc/',
               '',
+              '---',
+              '© 2026 **SriSri T** — [LinkedIn](https://www.linkedin.com/in/srisri-t/)',
+              '',
           ]
           with open(summary_path, 'a', encoding='utf-8') as sf:
               sf.write('\n'.join(lines))

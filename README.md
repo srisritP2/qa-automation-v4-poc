@@ -41,3 +41,8 @@ Generated reports:
 
 In `srisritP2/qa-automation-v4-poc`:
 - **`TEST_RESULTS_PAT`** — PAT with `Contents: Read and write` permission on `srisritP2/test-results-poc`.
+
+## Author & Ownership
+
+© 2026 **SriSri T** — All code, framework design, and automation suite belong to SriSri T.  
+LinkedIn: https://www.linkedin.com/in/srisri-t/
