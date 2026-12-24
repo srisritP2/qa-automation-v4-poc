@@ -1,0 +1,310 @@
+name: QA Automation POC
+
+on:
+  pull_request:
+    branches: [main]
+
+  workflow_dispatch:
+    inputs:
+      execution_profile:
+        description: "Execution Profile"
+        required: true
+        type: choice
+        default: "RapidSmokeTest"
+        options:
+          - RapidSmokeTest
+          - BuildTest
+          - Regression
+          - FullRegression
+      browser_mode:
+        description: "Browser Mode"
+        required: true
+        type: choice
+        default: "Headless"
+        options:
+          - Headless
+          - Headed
+      custom_tags:
+        description: "Custom Cucumber Tags (leave blank to use Execution Profile)"
+        required: false
+        type: string
+        default: ""
+      target_url:
+        description: "Target Application URL (leave blank for default POC URL)"
+        required: false
+        type: string
+        default: ""
+
+  repository_dispatch:
+    types: [deployment_ready]
+
+permissions:
+  contents: read
+
+jobs:
+  run-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout QA POC repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 11
+        uses: actions/setup-java@v4
+        with:
+          java-version: "11"
+          distribution: "temurin"
+          cache: maven
+
+      - name: Start virtual display (Xvfb)
+        run: |
+          sudo apt-get update -y && sudo apt-get install -y xvfb
+          Xvfb :99 -screen 0 1920x1080x24 &
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+
+      - name: Verify Chrome is available
+        run: google-chrome --version
+
+      - name: Configure Execution Parameters
+        run: |
+          EVENT_NAME="${{ github.event_name }}"
+          BROWSER_MODE="${{ inputs.browser_mode }}"
+          CUSTOM_TAGS="${{ inputs.custom_tags }}"
+          TARGET_URL="${{ inputs.target_url }}"
+
+          if [ -z "$BROWSER_MODE" ]; then BROWSER_MODE="Headless"; fi
+
+          if [ "$EVENT_NAME" = "repository_dispatch" ]; then
+            PROFILE="${{ github.event.client_payload.execution_profile }}"
+            if [ -z "$PROFILE" ]; then PROFILE="RapidSmokeTest"; fi
+            PAYLOAD_URL="${{ github.event.client_payload.target_url }}"
+            if [ -n "$PAYLOAD_URL" ]; then TARGET_URL="$PAYLOAD_URL"; fi
+            TAG_SOURCE="repository_dispatch (${{ github.event.action }}): $PROFILE"
+          elif [ "$EVENT_NAME" = "pull_request" ]; then
+            PROFILE="RapidSmokeTest"
+            TAG_SOURCE="pull_request: RapidSmokeTest"
+          else
+            PROFILE="${{ inputs.execution_profile }}"
+            if [ -z "$PROFILE" ]; then PROFILE="RapidSmokeTest"; fi
+            TAG_SOURCE="workflow_dispatch: $PROFILE"
+          fi
+
+          CUSTOM_TAGS=$(echo "$CUSTOM_TAGS" | xargs)
+          if [ -n "$CUSTOM_TAGS" ]; then
+            RAW_TAGS="$CUSTOM_TAGS"
+            TAG_SOURCE="Custom Tags: $CUSTOM_TAGS"
+          else
+            case "$PROFILE" in
+              "RapidSmokeTest"|"RapidSmoke"|"Smoke")
+                RAW_TAGS="@rapid-smoke"
+                ;;
+              "BuildTest")
+                RAW_TAGS="@buildtest"
+                ;;
+              "Regression")
+                RAW_TAGS="@regression"
+                ;;
+              "FullRegression"|"Full Regression")
+                RAW_TAGS="@fullregression"
+                ;;
+              *)
+                RAW_TAGS="@rapid-smoke"
+                ;;
+            esac
+          fi
+
+          # Always enforce exclusion of @quarantine scenarios
+          if echo "$RAW_TAGS" | grep -q "@quarantine"; then
+            EFFECTIVE_TAGS="$RAW_TAGS"
+          else
+            EFFECTIVE_TAGS="($RAW_TAGS) and not @quarantine"
+          fi
+
+          if [ "$BROWSER_MODE" = "Headed" ]; then
+            HEADLESS_FLAG="-Dheadless=false"
+          else
+            HEADLESS_FLAG="-Dheadless=true"
+          fi
+
+          TARGET_URL=$(echo "$TARGET_URL" | xargs)
+          if [ -n "$TARGET_URL" ]; then
+            # Ensure hash-router login route is targeted when root GitHub Pages URL is passed
+            case "$TARGET_URL" in
+              *"#"*) ;;
+              */) TARGET_URL="${TARGET_URL}#/login" ;;
+              *) TARGET_URL="${TARGET_URL}/#/login" ;;
+            esac
+            URL_MAVEN_ARG="-Durl=$TARGET_URL"
+            DISPLAY_URL="$TARGET_URL"
+          else
+            URL_MAVEN_ARG=""
+            DISPLAY_URL="Default (from config.properties)"
+          fi
+
+          {
+            echo "EFFECTIVE_TAGS=$EFFECTIVE_TAGS"
+            echo "HEADLESS_FLAG=$HEADLESS_FLAG"
+            echo "URL_MAVEN_ARG=$URL_MAVEN_ARG"
+            echo "DISPLAY_URL=$DISPLAY_URL"
+            echo "EXEC_PROFILE=$PROFILE"
+            echo "BROWSER_MODE=$BROWSER_MODE"
+            echo "TAG_SOURCE=$TAG_SOURCE"
+          } >> "$GITHUB_ENV"
+
+      - name: Run Cucumber suite
+        env:
+          DISPLAY: :99
+        run: |
+          echo "=========================================================="
+          echo "GeoCall V4 POC — QA Execution Configuration"
+          echo "Trigger Source:  ${{ env.TAG_SOURCE }}"
+          echo "Profile:         ${{ env.EXEC_PROFILE }}"
+          echo "Browser Mode:    ${{ env.BROWSER_MODE }}"
+          echo "Effective Tags:  ${{ env.EFFECTIVE_TAGS }}"
+          echo "Target URL:      ${{ env.DISPLAY_URL }}"
+          echo "=========================================================="
+
+          mkdir -p target/cucumber-reports
+
+          set +e
+          mvn test \
+            ${{ env.HEADLESS_FLAG }} \
+            -Dscreen.width=1920 \
+            -Dscreen.height=1080 \
+            "-Dcucumber.filter.tags=${{ env.EFFECTIVE_TAGS }}" \
+            -Dsurefire.failIfNoSpecifiedTests=false \
+            ${{ env.URL_MAVEN_ARG }} 2>&1 | tee target/cucumber-reports/maven-execution.log
+          MAVEN_EXIT_CODE=${PIPESTATUS[0]}
+          set -e
+
+          echo "MAVEN_EXIT_CODE=$MAVEN_EXIT_CODE" >> "$GITHUB_ENV"
+          echo "Maven execution completed with exit code: $MAVEN_EXIT_CODE"
+
+      - name: Upload Cucumber & Execution Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-poc-reports-${{ github.run_id }}
+          path: |
+            target/cucumber-reports/
+            test-output/
+            screenshots/
+          retention-days: 14
+
+      - name: Push Cucumber JSON to test-results-poc
+        if: always() && github.event_name != 'pull_request'
+        env:
+          TEST_RESULTS_PAT: ${{ secrets.TEST_RESULTS_PAT }}
+          RESULTS_REPO: srisritP2/test-results-poc
+          REPORT_SRC: target/cucumber-reports/CucumberTestReport.json
+        run: |
+          if [ ! -f "$REPORT_SRC" ]; then
+            echo "::warning::Report file $REPORT_SRC not found; skipping upload to $RESULTS_REPO."
+            exit 0
+          fi
+
+          if [ -z "$TEST_RESULTS_PAT" ]; then
+            echo "::error::Secret TEST_RESULTS_PAT is not configured. Skipping push to $RESULTS_REPO."
+            exit 0
+          fi
+
+          TIMESTAMP=$(date -u +%Y%m%d-%H%M%S)
+          REPORT_NAME="gcv4-${TIMESTAMP}.json"
+          WORKDIR=$(mktemp -d)
+          trap 'rm -rf "$WORKDIR"' EXIT
+
+          echo "Cloning $RESULTS_REPO..."
+          git clone --depth 1 "https://x-access-token:${TEST_RESULTS_PAT}@github.com/${RESULTS_REPO}.git" "$WORKDIR/results"
+
+          DEST_DIR="$WORKDIR/results/cucumber-report-viewer/public/TestResultsJsons"
+          mkdir -p "$DEST_DIR"
+          cp "$REPORT_SRC" "$DEST_DIR/$REPORT_NAME"
+
+          cd "$WORKDIR/results"
+          git config user.name "GeoCall QA Bot"
+          git config user.email "qa-bot@users.noreply.github.com"
+          git add "cucumber-report-viewer/public/TestResultsJsons/$REPORT_NAME"
+          git commit -m "chore(report): upload ${REPORT_NAME} (${{ env.EXEC_PROFILE }}, run ${{ github.run_id }})"
+
+          MAX_ATTEMPTS=3
+          PUSHED=false
+          for ATTEMPT in $(seq 1 $MAX_ATTEMPTS); do
+            echo "Push attempt ${ATTEMPT}/${MAX_ATTEMPTS} for ${REPORT_NAME}..."
+            if git push origin main; then
+              PUSHED=true
+              echo "✅ Uploaded ${REPORT_NAME} to ${RESULTS_REPO}"
+              echo "UPLOADED_REPORT_NAME=$REPORT_NAME" >> "$GITHUB_ENV"
+              break
+            fi
+            echo "Push failed (likely remote moved ahead); pulling with rebase before retry..."
+            git pull --rebase origin main
+          done
+
+          if [ "$PUSHED" != "true" ]; then
+            echo "::error::Failed to push ${REPORT_NAME} to ${RESULTS_REPO} after ${MAX_ATTEMPTS} attempts."
+            exit 1
+          fi
+
+      - name: Generate GitHub Actions Summary
+        if: always()
+        run: |
+          python3 - << 'EOF'
+          import json, os
+
+          summary_path = os.environ.get('GITHUB_STEP_SUMMARY')
+          if not summary_path:
+              raise SystemExit(0)
+
+          mvn_exit = os.environ.get('MAVEN_EXIT_CODE', '1')
+          status = 'PASSED' if mvn_exit == '0' else 'FAILED'
+          report_name = os.environ.get('UPLOADED_REPORT_NAME', 'Not uploaded')
+          json_path = 'target/cucumber-reports/CucumberTestReport.json'
+
+          total = passed = failed = skipped = 0
+          if os.path.exists(json_path):
+              try:
+                  with open(json_path, 'r', encoding='utf-8') as f:
+                      data = json.load(f)
+                  for feat in data:
+                      for el in feat.get('elements', []):
+                          if el.get('type') != 'scenario':
+                              continue
+                          total += 1
+                          statuses = [s.get('result', {}).get('status', 'undefined') for s in el.get('steps', [])]
+                          if 'failed' in statuses:
+                              failed += 1
+                          elif 'skipped' in statuses or 'undefined' in statuses:
+                              skipped += 1
+                          else:
+                              passed += 1
+              except Exception as exc:
+                  print(f'Unable to parse report JSON: {exc}')
+
+          lines = [
+              '# GeoCall V4 POC — QA Execution Summary',
+              '',
+              '| Field | Value |',
+              '|---|---|',
+              f"| Status | **{status}** (Maven exit `{mvn_exit}`) |",
+              f"| Trigger | `{os.environ.get('GITHUB_EVENT_NAME', 'N/A')}` |",
+              f"| Profile | `{os.environ.get('EXEC_PROFILE', 'N/A')}` |",
+              f"| Effective Tags | `{os.environ.get('EFFECTIVE_TAGS', 'N/A')}` |",
+              f"| Target URL | `{os.environ.get('DISPLAY_URL', 'N/A')}` |",
+              f'| Scenarios | {total} total ({passed} passed, {failed} failed, {skipped} skipped) |',
+              f'| Uploaded Report | `{report_name}` |',
+              '',
+              'Live Dashboard: https://srisritP2.github.io/test-results-poc/',
+              '',
+          ]
+          with open(summary_path, 'a', encoding='utf-8') as sf:
+              sf.write('\n'.join(lines))
+          EOF
+
+      - name: Enforce test execution exit code
+        if: always()
+        run: |
+          if [ "${{ env.MAVEN_EXIT_CODE }}" != "0" ]; then
+            echo "::error::Maven test suite failed with exit code: ${{ env.MAVEN_EXIT_CODE }}"
+            exit "${{ env.MAVEN_EXIT_CODE }}"
+          fi
